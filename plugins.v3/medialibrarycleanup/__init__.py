@@ -37,9 +37,9 @@ class MediaLibraryCleanup(_PluginBase):
     plugin_name = "媒体库清理"
     plugin_desc = "适合通过 NFS 挂载 NAS 的 MoviePilot。定时核对硬链接，确认下载源文件已删除后，清理媒体库中对应的影片。无需监听远端删除事件或连接下载器，下载目录只读。"
     plugin_icon = "clean.png"
-    plugin_version = "3.3.2"
-    plugin_author = "HomeOps"
-    author_url = ""
+    plugin_version = "3.3.3"
+    plugin_author = "wylyeak"
+    author_url = "https://github.com/wylyeak"
     plugin_config_prefix = "medialibrarycleanup_"
     plugin_order = 55
     auth_level = 2
