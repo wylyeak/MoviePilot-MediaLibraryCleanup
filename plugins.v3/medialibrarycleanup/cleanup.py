@@ -3,7 +3,7 @@ import datetime, fcntl, json, os, re, stat, sys, uuid
 from pathlib import Path
 
 
-home = Path('/config/source-link-guard')
+home = Path('/config/media-library-cleanup')
 state = home/'owners.json'
 import time, errno
 video = '.mp4 .mkv .avi .ts .mov .m4v .m2ts .wmv .rmvb .webm'.split()
@@ -295,7 +295,7 @@ def main(mode):
     configure(json.load(sys.stdin))
     detected=mounts()
     protect(mode=='--apply' and opt['videos'])
-    lock=os.open(home/'guard.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    lock=os.open(home/'cleanup.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     check(mounts()==detected,'挂载身份变化')
     previous=json.loads(state.read_text()) if state.exists() else {}

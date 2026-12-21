@@ -1,1 +1,1 @@
-{"SourceLinkGuard":{"name":"媒体库源文件守护","description":"按源文件联动清理，支持目录映射、预览和历史记录","icon":"clean.png","version":"3.1.5","author":"HomeOps","level":2}}
+{"MediaLibraryCleanup":{"name":"媒体库清理","description":"按源文件联动清理，支持目录映射、预览和历史记录","icon":"clean.png","version":"3.2.0","author":"HomeOps","level":2}}

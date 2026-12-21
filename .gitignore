@@ -4,6 +4,6 @@
 !/README.md
 !/package.v3.json
 !/plugins.v3/
-!/plugins.v3/sourcelinkguard/
-!/plugins.v3/sourcelinkguard/__init__.py
-!/plugins.v3/sourcelinkguard/guard.py
+!/plugins.v3/medialibrarycleanup/
+!/plugins.v3/medialibrarycleanup/__init__.py
+!/plugins.v3/medialibrarycleanup/cleanup.py

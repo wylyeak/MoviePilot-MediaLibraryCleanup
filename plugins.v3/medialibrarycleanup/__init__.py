@@ -10,7 +10,7 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.logging import logger
 from app.schemas.types import MessageType
 
-DATA = Path("/config/source-link-guard")
+DATA = Path("/config/media-library-cleanup")
 ZONE = ZoneInfo("Asia/Shanghai")
 
 DEFAULTS = {
@@ -33,14 +33,14 @@ DEFAULTS = {
     "days": 90
 }
 
-class SourceLinkGuard(_PluginBase):
-    plugin_name = "媒体库源文件守护"
+class MediaLibraryCleanup(_PluginBase):
+    plugin_name = "媒体库清理"
     plugin_desc = "按下载目录中的实际硬链接保护电影和电视剧。仅永久删除确认失去已知来源的媒体库文件。"
     plugin_icon = "clean.png"
-    plugin_version = "3.1.5"
+    plugin_version = "3.2.0"
     plugin_author = "HomeOps"
     author_url = ""
-    plugin_config_prefix = "sourcelinkguard_"
+    plugin_config_prefix = "medialibrarycleanup_"
     plugin_order = 55
     auth_level = 2
     _enabled = False
@@ -120,7 +120,7 @@ class SourceLinkGuard(_PluginBase):
     def get_service(self):
         if not self._enabled:
             return []
-        return [{"id":"SourceLinkGuard","name":"媒体库源文件核对",
+        return [{"id":"MediaLibraryCleanup","name":"媒体库清理",
                  "trigger":CronTrigger.from_crontab(self._cron, timezone=ZONE),
                  "func":self.run}]
 
@@ -163,10 +163,10 @@ class SourceLinkGuard(_PluginBase):
         failed = not result["success"] or not counts or (not preview and len(confirmed)+len(deferred)!=missing)
         if not failed and total==present and not unknown and not missing and all(x.startswith("目录基线初始化") for x in lines[1:]):
             return None
-        title = "媒体库联动清理完成" if confirmed else "媒体库源文件异常"
+        title = "媒体库清理完成" if confirmed else "媒体库清理异常"
         body = [stamp]
         if failed:
-            title = "媒体库源文件核对失败"
+            title = "媒体库清理失败"
             if result.get("error")=="系统目录异常":
                 body.append("无法确认本地硬链接配对，已停止。请检查 MoviePilot 系统目录。")
             elif any(t in result.get("error","") for t in ("挂载","设备号","目录身份","缺少可验证")):
@@ -176,18 +176,18 @@ class SourceLinkGuard(_PluginBase):
             moved = next((x.split() for x in lines if x.startswith("删除合计 ")), [])
             extra = f"、{moved[3]} 个附属文件" if len(moved)>=5 else ""
             body.append(f"已永久删除 {len(confirmed)} 个视频" + extra)
-            body.extend(SourceLinkGuard.describe(confirmed))
+            body.extend(MediaLibraryCleanup.describe(confirmed))
         if preview:
             title += "（预览）"
             if candidates:
                 body.append("预计清理，未删除")
-                body.extend(SourceLinkGuard.describe(candidates))
+                body.extend(MediaLibraryCleanup.describe(candidates))
         if deferred:
             body.append(f"暂缓清理 {len(deferred)} 项")
-            body.extend(SourceLinkGuard.describe(deferred[:15]))
+            body.extend(MediaLibraryCleanup.describe(deferred[:15]))
         if unknown:
             body.append(f"保留待核实 {unknown} 项" + ("（仅列前 15 项）" if unknown>15 else ""))
-            body.extend(SourceLinkGuard.describe(held))
+            body.extend(MediaLibraryCleanup.describe(held))
         return title, "\n".join(body)
 
     def run(self, force_preview=False):
@@ -215,7 +215,7 @@ class SourceLinkGuard(_PluginBase):
                 cfg["mappings"] = self.system_pairs()
             except Exception as exc:
                 raise RuntimeError("系统目录异常") from exc
-            proc = subprocess.run(["/opt/venv/bin/python3","-IB",str(Path(__file__).with_name("guard.py")),
+            proc = subprocess.run(["/opt/venv/bin/python3","-IB",str(Path(__file__).with_name("cleanup.py")),
                                    "--preview" if preview else "--apply"],
                                   input=json.dumps(cfg), capture_output=True, text=True, timeout=300, check=False)
             result.update(success=proc.returncode==0 and bool(proc.stdout.strip()), output=proc.stdout.strip())
@@ -253,7 +253,7 @@ class SourceLinkGuard(_PluginBase):
                    or "\n暂缓 " in output or (preview and "\n候选 " in output)
                    or (notice is not None and not cleaned))
         if notice is None and cfg["notify_ok"]:
-            notice = ("媒体库源文件核对正常",output.splitlines()[0])
+            notice = ("媒体库清理正常",output.splitlines()[0])
         if notice is not None and ((cleaned and cfg["notify_clean"]) or
                 (anomaly and cfg["notify_error"]) or (not cleaned and not anomaly and cfg["notify_ok"])):
             title, text = notice
@@ -268,16 +268,16 @@ class SourceLinkGuard(_PluginBase):
                 suffix = f" ({i}/{len(parts)})" if len(parts)>1 else ""
                 self.post_message(mtype=MessageType.MediaServer, title=title+suffix, text=part.strip())
         if not result["success"]:
-            logger.error("媒体库源文件核对失败，请检查 latest.json 和本次删除清单")
+            logger.error("媒体库清理失败，请检查 latest.json 和本次删除清单")
             return result
-        logger.info("媒体库源文件核对 " + result["output"].splitlines()[0])
+        logger.info("媒体库清理 " + result["output"].splitlines()[0])
 
         return result
 
     @staticmethod
     def buttons():
         return [{"component":"VBtn","text":label,"props":{"variant":"tonal","class":"ma-1","color":color},
-                 "events":{"click":{"api":"plugin/SourceLinkGuard/"+name,"method":"post"}}}
+                 "events":{"click":{"api":"plugin/MediaLibraryCleanup/"+name,"method":"post"}}}
                 for label,name,color in [("立即预览","preview","primary"),("按已保存设置执行","run","warning")]]
 
     def get_form(self):
@@ -318,7 +318,7 @@ class SourceLinkGuard(_PluginBase):
                 "if(!window.confirm('按已保存的配置运行。若已关闭仅预览，将永久删除符合条件的视频和关联文件，无法撤销。继续吗？')) return; ")
             action = ("function(e){ e.preventDefault(); " + confirm +
                       "const el=e.currentTarget; if(el.disabled)return; el.disabled=true; "
-                      "window.MoviePilotAPI.post('plugin/SourceLinkGuard/"+path+"',{})"
+                      "window.MoviePilotAPI.post('plugin/MediaLibraryCleanup/"+path+"',{})"
                       ".then(r=>{const v=r?.data??r; window.alert(v?.message||r?.message||'请到插件详情查看运行记录')})"
                       ".catch(()=>window.alert('运行失败，请检查插件日志')).finally(()=>{el.disabled=false}) }")
             return node("VBtn","立即预览" if preview else "确认后执行",type="button",onClick=action,
