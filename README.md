@@ -1,12 +1,16 @@
 # MediaLibraryCleanup · 媒体库清理
 
-**下载目录里的原片删了，媒体库里还留着能播放的硬链接？选这个插件。** 它定期核对电影和剧集，只清理媒体库一侧。只要下载源文件还在，无论是否做种、入库多久，影片都会保留。
+**在 NAS 上删了下载文件，MoviePilot 通过 NFS 挂载的媒体库里却还能播放？** 如果你希望同步清掉这些电影和剧集，可以用本插件。
+
+下载器运行在 NAS 上、MoviePilot 运行在另一台主机时，NAS 上的删除操作不会通过 NFS 触发客户端的 [inotify 文件事件](https://man7.org/linux/man-pages/man7/inotify.7.html)。而且，删除下载目录里的文件名后，媒体库中的硬链接仍能独立访问同一份内容。
+
+本插件**定时核对实际文件和已记录的硬链接关系**，无需监听删除事件，也无需连接 Transmission 或 qBittorrent。删除源文件后，插件在下次核对时识别清理候选，不会即时删片。下载目录只读。只要源文件还在，无论是否做种、入库多久，影片都会保留。
 
 ## 该选哪个插件？
 
 | 你想做什么 | 建议选择 | 关键区别 |
 | --- | --- | --- |
-| 删除下载源文件后，清掉媒体库里对应的电影或剧集 | **媒体库清理（本插件）** | 下载目录只读，不操作下载任务 |
+| 在 NAS 删除下载源文件后，清理媒体库里的硬链接 | **媒体库清理（本插件）** | 定时核对，适合 NFS 跨主机部署，不操作下载任务 |
 | 按用户或保留天数定期腾空间，即使源文件还在也要处理 | [定时清理媒体库](https://github.com/jxxghp/MoviePilot-Plugins/tree/main/plugins.v3/autoclean) | 按时间和清理方式处理，可涉及种子、下载源和媒体库文件 |
 | 在媒体服务器删片后，连同下载源、下载任务或整理历史一起处理 | [媒体文件同步删除](https://github.com/thsrite/MoviePilot-Plugins/tree/main/plugins.v3/mediasyncdel) | 从媒体服务器的删除事件反向联动到下载端 |
 | 删除媒体库的软链接或 STRM 文件后，也删除云盘原片 | [云盘同步删除](https://github.com/thsrite/MoviePilot-Plugins/tree/main/plugins.v3/cloudsyncdel) | 处理云盘文件，不依赖本地硬链接 |

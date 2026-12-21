@@ -1,1 +1,1 @@
-{"MediaLibraryCleanup":{"name":"媒体库清理","description":"删除下载源文件后，联动清理媒体库中已记录的硬链接。只删任务、保留源文件时不清理。下载目录只读，不按入库天数删片。","icon":"clean.png","version":"3.3.1","author":"HomeOps","level":2,"plugin_readme":"https://github.com/wylyeak/MoviePilot-MediaLibraryCleanup/blob/main/README.md"}}
+{"MediaLibraryCleanup":{"name":"媒体库清理","description":"适合通过 NFS 挂载 NAS 的 MoviePilot。定时核对硬链接，确认下载源文件已删除后，清理媒体库中对应的影片。无需监听远端删除事件或连接下载器，下载目录只读。","icon":"clean.png","version":"3.3.2","author":"HomeOps","level":2,"plugin_readme":"https://github.com/wylyeak/MoviePilot-MediaLibraryCleanup/blob/main/README.md"}}

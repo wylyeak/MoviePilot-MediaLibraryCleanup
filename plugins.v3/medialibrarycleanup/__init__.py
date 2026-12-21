@@ -35,9 +35,9 @@ DEFAULTS = {
 
 class MediaLibraryCleanup(_PluginBase):
     plugin_name = "媒体库清理"
-    plugin_desc = "删除下载源文件后，联动清理媒体库中已记录的硬链接。只删任务、保留源文件时不清理。下载目录只读，不按入库天数删片。"
+    plugin_desc = "适合通过 NFS 挂载 NAS 的 MoviePilot。定时核对硬链接，确认下载源文件已删除后，清理媒体库中对应的影片。无需监听远端删除事件或连接下载器，下载目录只读。"
     plugin_icon = "clean.png"
-    plugin_version = "3.3.1"
+    plugin_version = "3.3.2"
     plugin_author = "HomeOps"
     author_url = ""
     plugin_config_prefix = "medialibrarycleanup_"
@@ -341,7 +341,7 @@ class MediaLibraryCleanup(_PluginBase):
         settings = [
             row(col(switch("enabled","启用定时核对"),4),col(switch("preview","仅预览"),3),
                 col(field("cron","Cron（北京时间）"),5)),
-            note("适用于先删下载源、再清理媒体库硬链接。只删任务会保留影片。按天清理请选「定时清理媒体库」，从媒体服务器删片并同步删源请选「媒体文件同步删除」。"),
+            note("通过 NFS 挂载 NAS 时，插件定时核对硬链接，无需监听远端删除事件。只删下载任务、保留源文件时不会清理。按天清理请选「定时清理媒体库」，从媒体服务器删片并同步删源请选「媒体文件同步删除」。"),
             node("VAlert",type="warning",variant="tonal",density="compact",
                  text="关闭「仅预览」后，清理将永久删除媒体库文件。下载目录只读。"),
             node("div","系统目录",**{"class":"text-subtitle-1 font-weight-bold mt-4"}),
@@ -375,7 +375,7 @@ class MediaLibraryCleanup(_PluginBase):
 
     def get_page(self):
         items=self.buttons()
-        items.append({"component":"VAlert","props":{"text":"定期核对硬链接，仅在下载源文件消失后清理对应的媒体库视频。只删任务、保留文件时不清理。手动操作使用已保存设置，正式清理会永久删除。","type":"info"}})
+        items.append({"component":"VAlert","props":{"text":"在 NAS 上删除下载源文件后，插件会在下次核对时检查对应的媒体库硬链接。无需连接下载器。只删任务、保留文件时不清理。手动操作使用已保存设置，正式清理会永久删除。","type":"info"}})
         panels=[]
         files=sorted(DATA.glob("history-*.json"),reverse=True)
         if not files and (DATA/"latest.json").is_file():
