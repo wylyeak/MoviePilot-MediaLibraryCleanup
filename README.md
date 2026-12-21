@@ -4,10 +4,6 @@ MoviePilot V3 插件。按下载文件与媒体库视频的硬链接关系联动
 
 **正式运行会永久删除文件，插件没有回收站。** 新安装默认停用，且默认仅预览。启用前请核对目录、备份和排除项。
 
-## 从旧版迁移
-
-3.2.0 更换了插件 ID。旧版 SourceLinkGuard 用户请先停用旧插件并备份设置和数据，再将 `/config/source-link-guard/` 复制到空的新目录 `/config/media-library-cleanup/`。新插件需重新保存设置并预览。请勿同时启用两个版本。
-
 ## 安装与使用
 
 1. 在 MoviePilot 插件市场添加仓库 `https://github.com/wylyeak/MoviePilot-MediaLibraryCleanup`。也可将整个仓库放到 MoviePilot 容器可读的持久化目录，在 MoviePilot 的本地插件仓库设置中添加该目录。仓库根目录应直接包含 `package.v3.json` 与 `plugins.v3/`。
