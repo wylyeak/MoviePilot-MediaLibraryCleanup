@@ -1,0 +1,9 @@
+# Only the plugin and public documentation belong in this repository.
+*
+!/.gitignore
+!/README.md
+!/package.v3.json
+!/plugins.v3/
+!/plugins.v3/sourcelinkguard/
+!/plugins.v3/sourcelinkguard/__init__.py
+!/plugins.v3/sourcelinkguard/guard.py

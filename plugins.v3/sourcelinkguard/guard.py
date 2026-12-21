@@ -1,0 +1,354 @@
+"""Local pt_down -> media_lib. Default dry run; --record only saves verified ownership."""
+import datetime, fcntl, json, os, re, stat, sys, uuid
+from pathlib import Path
+
+
+home = Path('/config/source-link-guard')
+state = home/'owners.json'
+import time, errno
+video = '.mp4 .mkv .avi .ts .mov .m4v .m2ts .wmv .rmvb .webm'.split()
+sub = {'.srt','.ass','.ssa','.vtt','.sup','.sub','.idx'}
+def check(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+def configure(cfg):
+    global roots, sources_by_root, libs, cats, skips, opt, meta
+    opt=dict(cfg)
+    for key,lo,hi in [('limit',1,500),('drop',1,99),('grace',0,8760),('days',1,3650)]:
+        check(str(cfg[key]).isdigit() and lo<=int(cfg[key])<=hi,'数值设置无效 '+key)
+        opt[key]=int(cfg[key])
+    for k in ('videos','nfo','images','empty','subtitles'):
+        check(type(opt[k]) is bool,'开关无效 '+k)
+    meta=set()
+    if opt['nfo']: meta.add('.nfo')
+    if opt['images']: meta.update(['.jpg','.jpeg','.webp','.png'])
+    if opt['subtitles']: meta.update(sub)
+    cats={}
+    roots={}; sources_by_root={}; libs={}
+    check(isinstance(cfg.get("mappings"),list),"系统目录无效")
+    for pair in cfg["mappings"]:
+        check(isinstance(pair,dict) and set(pair)=={"source","library","categories"} and
+              all(isinstance(v,str) and v and not any(c in v for c in "\r\n|") for v in (pair["source"],pair["library"])),"目录配对无效")
+        src,lib=Path(pair["source"]),Path(pair["library"])
+        check(src.is_absolute() and lib.is_absolute() and len(src.parts)>=4 and len(lib.parts)>=4,'需填写挂载卷下的绝对路径')
+        root=Path(*src.parts[:3])
+        check(root.parent==Path('/mnt') and lib.is_relative_to(root) and root not in libs,'每个独立挂载卷填写一组映射')
+        check(not src.is_relative_to(lib) and not lib.is_relative_to(src) and 'pt_down' not in lib.parts and 'media_lib' not in src.parts,'下载目录和媒体库重叠或反向')
+        check(all(not any(t.startswith('.') or t=='pic' for t in p.parts) for p in (src,lib)),'路径受保护')
+        roots[root]=root
+        sources_by_root[root]=src
+        libs[root]=lib
+        values=pair["categories"]
+        check(isinstance(values,list) and values and all(v in ("电影","电视剧") for v in values)
+              and len(set(values))==len(values),"系统影视分类无效")
+        cats[root]=values
+    check(roots,'未配置映射')
+    skips=[Path(x.strip()) for x in (cfg.get('exclude') or '').splitlines() if x.strip()]
+    for p in skips:
+        check('..' not in p.parts and any(p.is_relative_to(d) for d in [*libs.values(),*sources_by_root.values()]),'排除路径必须位于已配置目录内')
+
+def excluded(p):
+    return any(p.is_relative_to(x) for x in skips)
+
+def mount_table():
+    def decode(s):
+        return re.sub(r'\\([0-7]{3})', lambda m:chr(int(m[1],8)),s)
+    table={}
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left,right=line.split(' - ',1)
+        fields=left.split()
+        point=Path(decode(fields[4]))
+        if not point.is_relative_to('/mnt'): continue
+        fs,source=right.split()[:2]
+        table.setdefault(point,[]).append((fs,decode(source),decode(fields[3]),fields[2]))
+    return table
+
+def identify(root,table):
+    entries=table.get(root,[])
+    check(len(entries)==1,'挂载缺失或重复')
+    fs,source,subpath,dev=entries[0]
+    check(fs in ('nfs','nfs4','ext4','xfs','btrfs') and source not in ('','none','-'),'挂载类型不支持')
+    check(not any(p!=root and p.is_relative_to(root) for p in table),'存在嵌套挂载')
+    st=root.stat()
+    check(dev==f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}','设备号与挂载不符')
+    return [fs,source,subpath,st.st_ino]
+
+def mounts():
+    table=mount_table()
+    devices=set()
+    volumes={}
+    for r in roots.values():
+        info=identify(r,table)
+        dev=r.stat().st_dev
+        check(dev not in devices,'重复挂载')
+        devices.add(dev)
+        paths=[sources_by_root[r],libs[r],*(libs[r]/c for c in cats[r])]
+        for p in paths:
+            check(p.is_dir() and p.resolve(strict=True)==p and p.stat().st_dev==dev,'媒体路径异常')
+        volumes[str(r)]={'volume':info,'paths':{str(p):p.stat().st_ino for p in paths}}
+    return volumes
+
+def validate_pins(old,current):
+    check(isinstance(old,dict),'挂载基线异常')
+    for root,item in current.items():
+        if root not in old: continue
+        ref=old[root]
+        check(ref['volume']==item['volume'],'挂载身份变化')
+        for path,ino in item['paths'].items():
+            check(ref['paths'].get(path,ino)==ino,'目录身份变化')
+
+def missing(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+def identity(p):
+    st=p.lstat()
+    check(stat.S_ISREG(st.st_mode) and p.resolve()==p,'文件类型异常')
+    return [st.st_ino,st.st_size,st.st_mtime_ns]
+
+def inventory():
+    sources={}
+    def fail(e): raise e
+    for r in roots.values():
+        for parent,dirs,names in os.walk(sources_by_root[r],onerror=fail):
+            dirs[:]=sorted(d for d in dirs if d not in ('@eaDir','#recycle','.snapshot','@Recycle'))
+            for n in sorted(names):
+                p=Path(parent)/n
+                st=p.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_nlink>1:
+                    sources.setdefault((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns),[]).append(str(p))
+    current={}
+    def error(e): raise e
+    for r in roots.values():
+        for cat in cats[r]:
+            for parent,dirs,names in os.walk(libs[r]/cat,onerror=error):
+                dirs[:]=[d for d in dirs if d not in ('@eaDir','#recycle','.snapshot')]
+                for n in names:
+                    p=Path(parent)/n
+                    if p.suffix.lower() not in video: continue
+                    stamp=identity(p)
+                    current[str(p)]=[stamp,sources.get((p.stat().st_dev,*stamp),[])]
+    return current
+
+def plan(old,current):
+    move={}; known={}; unknown=[]
+    for p,(stamp,owners) in current.items():
+        if owners:
+            known[p]=[stamp,owners]
+        elif p in old and old[p][0]==stamp and old[p][1]:
+            known[p]=old[p]
+            if not excluded(Path(p)) and not any(excluded(Path(x)) for x in old[p][1]) and Path(p).lstat().st_nlink==1 and all(missing(Path(src)) for src in old[p][1]):
+                move[Path(p)]=stamp
+            else:
+                unknown.append(p)
+        else: unknown.append(p)
+    return known,move,unknown
+
+def sidecars(move):
+    extra={}
+    for folder in {p.parent for p in move}:
+        group=[p for p in move if p.parent==folder]
+        others={x.stem for x in folder.iterdir() if x.suffix.lower() in video and x not in move}
+        group=[p for p in group if p.stem not in others]
+        for x in folder.iterdir():
+            if excluded(x): continue
+            if opt['subtitles'] and x.suffix.lower() in sub and any(re.fullmatch(re.escape(p.stem)+r'(?:\.[\w-]+)*',x.stem) for p in group):
+                extra[x]=identity(x)
+            if x.suffix.lower() in meta and any(x.stem in (p.stem,p.stem+'-thumb',p.stem+'-poster',p.stem+'-fanart') for p in group):
+                extra[x]=identity(x)
+    # Shared artwork only when the last video in this exact season/show leaves.
+    groups=set()
+    for p in move:
+        folder=p.parent
+        if re.fullmatch(r'Season \d+',folder.name):
+            groups.add(folder)
+            groups.add(folder.parent)
+        elif folder.name.endswith(')'):
+            groups.add(folder)
+    for folder in groups:
+        if not re.fullmatch(r'Season \d+|.+ \(\d{4}\)',folder.name): continue
+        if not any(folder!=lib/c and folder.is_relative_to(lib/c) for r,lib in libs.items() for c in cats[r]): continue
+        shared={}
+        safe=True
+        for x in folder.rglob('*'):
+            if excluded(x) or x.is_symlink():
+                safe=False; break
+            if x.is_dir() or x in move or x in extra: continue
+            if ((opt['nfo'] and x.name=='.plexmatch') or (x.suffix.lower() in meta and
+                re.fullmatch(r'tvshow|movie|season|poster|folder|logo|clearlogo|banner|backdrop|fanart\d*|season\d+-poster',x.stem,re.I))):
+                shared[x]=identity(x)
+            else:
+                safe=False; break
+        if safe: extra.update(shared)
+    return extra
+
+def delete_confirmed(move, known):
+    run=datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+    extra=sidecars(move)
+    batch={**move,**extra}
+    def verify(p):
+        root,=[r for r in roots.values() if any(p.is_relative_to(libs[r]/c) for c in cats[r])]
+        check(not excluded(p) and p.resolve(strict=True)==p and identity(p)==batch[p] and p.stat().st_dev==root.stat().st_dev,'文件已改变')
+        check(p.lstat().st_nlink==1,'文件存在其他硬链接，停止删除')
+        if p in move:
+            stamp,paths=known[str(p)]
+            check(stamp==move[p] and paths and p.suffix.lower() in video,'来源记录异常')
+            for name in paths:
+                src=Path(name)
+                check(src.is_relative_to(sources_by_root[root]) and src.resolve()==src and missing(src),'来源已恢复或路径异常')
+            check(p.lstat().st_nlink==1,'文件已重新关联')
+        else:
+            check(p.name=='.plexmatch' or p.suffix.lower() in meta,'附属文件类型异常')
+        return root
+    for p in batch: verify(p)
+    check(sidecars(move)==extra,'附属文件已变化')
+    with (home/('delete-'+run+'.jsonl')).open('x') as log:
+        for p,stamp in batch.items():
+            root=verify(p)
+            flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY
+            fd=os.open(root,flags)
+            try:
+                for part in p.parent.relative_to(root).parts:
+                    child=os.open(part,flags,dir_fd=fd)
+                    os.close(fd)
+                    fd=child
+                st=os.stat(p.name,dir_fd=fd,follow_symlinks=False)
+                check(stat.S_ISREG(st.st_mode) and st.st_dev==root.stat().st_dev and
+                      [st.st_ino,st.st_size,st.st_mtime_ns]==stamp and
+                      st.st_nlink==1,'删除前文件已变化')
+                os.unlink(p.name,dir_fd=fd)
+            finally:
+                os.close(fd)
+            if p in move: print('已删除',' '.join(str(p).splitlines()),flush=True)
+            log.write(json.dumps([str(p),stamp],ensure_ascii=False)+'\n')
+            log.flush()
+    if opt['empty']:
+        parents=set()
+        for p in batch:
+            for folder in p.parents:
+                if not any(folder!=lib/c and folder.is_relative_to(lib/c) for r,lib in libs.items() for c in cats[r]): break
+                parents.add(folder)
+        for folder in sorted(parents,key=lambda x:-len(x.parts)):
+            if any(s.is_relative_to(folder) for s in skips): continue
+            check(folder.resolve()==folder,'目录路径异常')
+            try: folder.rmdir()
+            except OSError as e:
+                if e.errno not in (errno.ENOTEMPTY,errno.ENOENT,errno.EEXIST): raise
+    print('删除合计',len(move),'视频',len(extra),'附属文件',run)
+
+def protect(apply):
+    """Restrict this worker only. Fail closed if either kernel filter is unavailable."""
+    import ctypes as c
+    check(sys.platform=='linux' and os.uname().machine=='x86_64','不支持的内核平台')
+    libc=c.CDLL(None,use_errno=True)
+    def call(n,*args):
+        res=libc.syscall(n,*args)
+        if res<0: raise OSError(c.get_errno(),'Landlock 初始化失败')
+        return res
+    check(call(444,0,0,1)>=3,'Landlock ABI 不支持截断保护')
+    # Handle all filesystem mutations through ABI 3; allow only state and library unlinks.
+    write,remove,create,truncate=2,32,256,16384
+    mask=c.c_uint64(0x7fff & ~(1|4|8))
+    rules=call(444,c.byref(mask),8,0)
+    class Rule(c.Structure):
+        _layout_='ms'
+        _pack_=1
+        _fields_=[('rights',c.c_uint64),('parent_fd',c.c_int)]
+    def allow(path,rights):
+        check(path.resolve(strict=True)==path,'权限路径异常')
+        fd=os.open(path,os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try: call(445,rules,1,c.byref(Rule(rights,fd)),0)
+        finally: os.close(fd)
+    try:
+        check(all(home.stat().st_dev!=r.stat().st_dev for r in roots.values()),'状态目录与媒体卷重叠')
+        allow(home,write|remove|create|truncate)
+        if apply:
+            for r in roots.values():
+                for cat in cats[r]:
+                    allow(libs[r]/cat,remove | (16 if opt['empty'] else 0))
+        check(libc.prctl(38,1,0,0,0)==0,'无法限制权限')
+        call(446,rules,0)
+    finally: os.close(rules)
+    # Landlock does not cover metadata-only operations.
+    sc=c.CDLL('libseccomp.so.2')
+    sc.seccomp_init.restype=c.c_void_p
+    ctx=c.c_void_p(sc.seccomp_init(0x7fff0000))
+    check(ctx.value,'seccomp 初始化失败')
+    try:
+        names=('chmod fchmod fchmodat chown fchown lchown fchownat utime utimes futimesat utimensat '
+               'setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr '
+               'io_uring_setup io_uring_enter io_uring_register socket connect')
+        numbers={sc.seccomp_syscall_resolve_name(name.encode()) for name in names.split()}
+        check(min(numbers)>=0,'seccomp 系统调用解析失败')
+        for nr in numbers|{452,463,466}: # x86-64 fchmodat2, setxattrat, removexattrat
+            check(sc.seccomp_rule_add(ctx,0x50001,nr,0)==0,'seccomp 规则失败')
+        check(sc.seccomp_load(ctx)==0,'seccomp 加载失败')
+    finally: sc.seccomp_release(ctx)
+
+def main(mode):
+    check(mode in ('--preview','--apply'),'参数无效')
+    os.umask(0o077)
+    configure(json.load(sys.stdin))
+    detected=mounts()
+    protect(mode=='--apply' and opt['videos'])
+    lock=os.open(home/'guard.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    check(mounts()==detected,'挂载身份变化')
+    previous=json.loads(state.read_text()) if state.exists() else {}
+    pins=previous.get('volumes',{})
+    validate_pins(pins,detected)
+    mappings='\n'.join(f'{sources_by_root[r]} | {libs[r]}' for r in roots.values())
+    # Preserve the pre-3.1.5 scope for identical categories on every volume.
+    category_scope=','.join(next(iter(cats.values())))
+    if len({tuple(v) for v in cats.values()})>1:
+        category_scope={str(r):v for r,v in cats.items()}
+    scope=[mappings,category_scope,opt.get('exclude') or '']
+    if previous.get("scope"):
+        former={x.split(" | ")[0] for x in previous["scope"][0].splitlines()}
+        check(former.issubset({str(x) for x in sources_by_root.values()}),"系统目录缺少原下载映射，停止清理")
+    reset=previous.get('scope')!=scope or not pins or any(r not in pins for r in detected)
+    if reset:
+        current=inventory()
+        for lib in libs.values():
+            check(any(links and Path(p).is_relative_to(lib) for p,(_,links) in current.items()),'缺少可验证的同卷硬链接')
+        check(mounts()==detected,'挂载身份变化')
+    if reset:
+        for path,(_,old_sources) in previous.get("known",{}).items():
+            check(not any(Path(path).is_relative_to(src) for src in sources_by_root.values()),"下载目录覆盖旧媒体库")
+            check(not any(Path(src).is_relative_to(lib) for lib in libs.values() for src in old_sources),"媒体库覆盖旧下载源")
+        previous={}
+    else: check(previous.get('version')==2 and previous.get('count',0)>0,'基线无效')
+    if not reset: current=inventory()
+    check(current,'未读取到媒体文件')
+    known,move,unknown=plan(previous.get('known',{}),current)
+    now=time.time()
+    since={str(p):previous.get('since',{}).get(str(p),now) for p in move}
+    due={p:v for p,v in move.items() if now-since[str(p)]>=opt['grace']*3600 and opt['videos']}
+    print('媒体库视频',len(current),'源文件存在',sum(bool(v[1]) for v in current.values()),'源文件消失',len(move),'待核实',len(unknown),flush=True)
+    if reset: print("目录基线初始化，本轮不删除")
+    for p in move: print('候选' if p in due else '暂缓',' '.join(str(p).splitlines()))
+    for p in unknown[:15]: print('保留',' '.join(str(p).splitlines()))
+    check(len(current)*100>=previous.get('count',0)*(100-opt['drop']),'媒体库数量异常减少')
+    check(len(due)<=opt['limit'],'超过单次清理上限')
+    if mode=='--preview':
+        if due: print('附属文件候选',len(sidecars(due)))
+        return
+    if due:
+        check(mounts()==detected,'挂载身份变化')
+        check(inventory()==current and plan(known,current)[1]==move,'复核出现变化，跳过')
+        check(mounts()==detected,'挂载身份变化')
+        delete_confirmed(due,known)
+        for p in due:
+            known.pop(str(p))
+            since.pop(str(p))
+    tmp=home/(uuid.uuid4().hex+'.tmp')
+    with tmp.open('x') as f:
+        json.dump(dict(version=2,count=len(current)-len(due),known=known,scope=scope,since=since,volumes={**pins,**detected}),f,ensure_ascii=False)
+    tmp.replace(state)
+
+if __name__=='__main__':
+    main(sys.argv[1] if len(sys.argv)==2 else '--preview')
