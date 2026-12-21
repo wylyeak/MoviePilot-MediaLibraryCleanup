@@ -7,3 +7,6 @@
 !/plugins.v3/medialibrarycleanup/
 !/plugins.v3/medialibrarycleanup/__init__.py
 !/plugins.v3/medialibrarycleanup/cleanup.py
+
+!/tests/
+!/tests/test_cleanup.py

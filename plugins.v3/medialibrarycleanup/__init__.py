@@ -1,4 +1,4 @@
-"""MoviePilot V3 local plugin for NFS media libraries."""
+"""MoviePilot V3 local plugin for hard-linked media libraries."""
 import json
 import re
 import subprocess
@@ -37,7 +37,7 @@ class MediaLibraryCleanup(_PluginBase):
     plugin_name = "媒体库清理"
     plugin_desc = "按下载目录中的实际硬链接保护电影和电视剧。仅永久删除确认失去已知来源的媒体库文件。"
     plugin_icon = "clean.png"
-    plugin_version = "3.2.0"
+    plugin_version = "3.3.0"
     plugin_author = "HomeOps"
     author_url = ""
     plugin_config_prefix = "medialibrarycleanup_"
@@ -65,10 +65,10 @@ class MediaLibraryCleanup(_PluginBase):
             if item.storage != "local" or item.library_storage != "local":
                 continue
             pair = (item.download_path, item.library_path)
-            if any(not x or not x.startswith("/mnt/") or any(c in x for c in "\r\n|") or ".." in Path(x).parts for x in pair):
+            if any(not x or not Path(x).is_absolute() or x.startswith("//") or any(c in x for c in "\r\n|") or ".." in Path(x).parts for x in pair):
                 raise ValueError("本地硬链接目录不完整")
             src, lib = map(Path,pair)
-            if (len(src.parts)<4 or src.parts[:3]!=lib.parts[:3] or
+            if (len(src.parts)<2 or len(lib.parts)<2 or
                     src.is_relative_to(lib) or lib.is_relative_to(src)):
                 raise ValueError("下载与媒体库目录冲突")
             if item.library_type_folder is not True:
@@ -80,8 +80,8 @@ class MediaLibraryCleanup(_PluginBase):
                     raise ValueError("无法确认影视类型")
                 selected = [fixed]
             result.setdefault((str(src),str(lib)),set()).update(selected)
-        if not result or len({Path(x).parts[2] for x,y in result}) != len(result):
-            raise ValueError("未找到有效的硬链接目录或同卷存在多组映射")
+        if not result:
+            raise ValueError("未找到有效的硬链接目录")
         return [{"source":x,"library":y,"categories":[t for t in types if t in result[x,y]]}
                 for x,y in sorted(result)]
 
@@ -204,11 +204,8 @@ class MediaLibraryCleanup(_PluginBase):
     def execute(self,cfg,preview):
         now = datetime.now(ZONE)
         result = dict(started=now.isoformat(), preview=preview, success=False)
+        report_identity = None
         try:
-            if not DATA.exists():
-                DATA.mkdir(mode=0o700)
-            if DATA.resolve()!=DATA or DATA.stat().st_dev!=DATA.parent.stat().st_dev:
-                raise OSError("状态目录异常")
             if not str(cfg["days"]).isdigit() or not 1<=int(cfg["days"])<=3650:
                 raise ValueError("历史天数无效")
             try:
@@ -218,6 +215,8 @@ class MediaLibraryCleanup(_PluginBase):
             proc = subprocess.run(["/opt/venv/bin/python3","-IB",str(Path(__file__).with_name("cleanup.py")),
                                    "--preview" if preview else "--apply"],
                                   input=json.dumps(cfg), capture_output=True, text=True, timeout=300, check=False)
+            report_identity = next((line for line in proc.stderr.splitlines()
+                                    if line.startswith("STATE_READY ")), None)
             result.update(success=proc.returncode==0 and bool(proc.stdout.strip()), output=proc.stdout.strip())
             if proc.returncode:
                 result["error"] = (proc.stderr.strip().splitlines() or ["执行失败"])[-1][:400]
@@ -229,7 +228,9 @@ class MediaLibraryCleanup(_PluginBase):
         result["finished"] = datetime.now(ZONE).isoformat()
         tmp = DATA / (now.strftime("%Y%m%d-%H%M%S-%f")+".tmp")
         try:
-            if DATA.resolve(strict=True)!=DATA or DATA.stat().st_dev!=DATA.parent.stat().st_dev:
+            st=DATA.stat()
+            if (report_identity!=f"STATE_READY {st.st_dev}:{st.st_ino}" or
+                    DATA.resolve(strict=True)!=DATA or st.st_dev!=DATA.parent.stat().st_dev):
                 raise OSError("报告目录异常")
             with tmp.open("x") as f:
                 json.dump(result,f,ensure_ascii=False)
@@ -245,7 +246,7 @@ class MediaLibraryCleanup(_PluginBase):
                         file.unlink()
         except (OSError,ValueError,TypeError):
             result["success"] = False
-            logger.error("核对报告写入失败")
+            logger.error("状态目录未通过校验或报告写入失败")
         notice = self.report(result)
         output = result.get("output","")
         cleaned = "\n已删除 " in output
@@ -363,7 +364,7 @@ class MediaLibraryCleanup(_PluginBase):
                           col(switch("notify_ok","正常无变化")),col(switch("details","附带剧集明细"))),
                       note("使用 MoviePilot 的媒体服务器通知渠道。")),
                 group("手动执行与目录规则",
-                      note("每卷一组本地硬链接，挂载点为 /mnt/卷名。两目录不可重叠。修改映射、分类或排除项后，首次正式运行只建立基线。"),
+                      note("自动识别挂载点。同卷可配置多组硬链接规则，下载目录和媒体库不能重叠。修改映射、分类或排除项后，首次正式运行只建立基线。"),
                       note("此操作使用已保存的配置。请先保存并预览，核对待清理清单。"),
                       button(False))
             ])
