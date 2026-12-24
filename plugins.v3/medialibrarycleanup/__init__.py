@@ -33,11 +33,19 @@ DEFAULTS = {
     "days": 90
 }
 
+NUMBER_FIELDS = {
+    "limit": ("单次上限（个）", 0, 500),
+    "drop": ("数量降幅上限（%）", 0, 99),
+    "grace": ("宽限期（小时）", 0, 8760),
+    "days": ("历史保留（天）", 1, 3650),
+}
+
+
 class MediaLibraryCleanup(_PluginBase):
     plugin_name = "媒体库清理"
     plugin_desc = "适合通过 NFS 挂载 NAS 的 MoviePilot。定时核对硬链接，确认下载源文件已删除后，清理媒体库中对应的影片。无需监听远端删除事件或连接下载器，下载目录只读。"
     plugin_icon = "clean.png"
-    plugin_version = "3.3.3"
+    plugin_version = "3.3.6"
     plugin_author = "wylyeak"
     author_url = "https://github.com/wylyeak"
     plugin_config_prefix = "medialibrarycleanup_"
@@ -106,13 +114,42 @@ class MediaLibraryCleanup(_PluginBase):
                 for name,func,label in (("preview",self.manual_preview,"立即预览"),
                                          ("run",self.manual_run,"按已保存设置执行"))]
 
-    def manual_preview(self):
-        return self.run(force_preview=True)
+    def manual_preview(self, silent: bool = False):
+        """只读预览。可为本次预览关闭通知，不改变已保存设置或定时任务。"""
+        return self.manual_response(True, silent=silent)
 
-    def manual_run(self):
+    def manual_run(self, expected_plan: str | None = None):
         if not self._enabled:
-            return dict(success=False,message="请先启用并保存插件")
-        return self.run()
+            return dict(success=False,message="请先启用并保存插件",data=None)
+        return self.manual_response(self._preview, expected_plan=expected_plan)
+
+    def manual_response(self, preview, silent=False, expected_plan=None):
+        """手动操作返回 MoviePilot 三字段响应，保留定时任务的失败信号。"""
+        try:
+            cfg = self.cfg.copy()
+            if expected_plan is not None:
+                if not re.fullmatch(r"[a-f0-9]{64}",expected_plan):
+                    return dict(success=False,message="清理清单校验值无效",data=None)
+                cfg["expected_plan"] = expected_plan
+            if preview and silent:
+                cfg.update(notify_error=False, notify_ok=False, notify_clean=False)
+            result = self.execute(cfg,preview)
+        except Exception:
+            logger.error("媒体库清理请求异常，请核对本次删除清单")
+            return dict(success=False,message="运行异常，请核对插件日志和删除清单",data=None)
+        if result.get("config_error"):
+            message = result["config_error"]
+        elif result.get("limit_warning"):
+            message = result["limit_warning"]
+            if result.get("report_failed"):
+                message += "。历史写入失败，请检查日志"
+            elif preview:
+                message += "。完整清单见插件详情"
+        elif result["success"]:
+            message = result["output"].splitlines()[0]+"，详情见插件页面"
+        else:
+            message = "核对失败，请检查插件历史、日志和删除清单"
+        return dict(success=result["success"],message=message,data=None)
 
     def stop_service(self):
         self._enabled = False
@@ -161,10 +198,12 @@ class MediaLibraryCleanup(_PluginBase):
         deferred = [x[3:] for x in lines if x.startswith("暂缓 ")]
         total,present,missing,unknown = map(int,counts.groups()) if counts else (0,0,0,0)
         failed = not result["success"] or not counts or (not preview and len(confirmed)+len(deferred)!=missing)
-        if not failed and total==present and not unknown and not missing and all(x.startswith("目录基线初始化") for x in lines[1:]):
+        if not failed and total==present and not unknown and not missing and all(x.startswith(("目录基线初始化","清理清单校验值")) for x in lines[1:]):
             return None
         title = "媒体库清理完成" if confirmed else "媒体库清理异常"
         body = [stamp]
+        if result.get("limit_warning"):
+            body.append(result["limit_warning"])
         if failed:
             title = "媒体库清理失败"
             if result.get("error")=="系统目录异常":
@@ -182,6 +221,10 @@ class MediaLibraryCleanup(_PluginBase):
             if candidates:
                 body.append("预计清理，未删除")
                 body.extend(MediaLibraryCleanup.describe(candidates))
+        retained = [x.split(" ",1)[1] for x in lines if x.startswith("保留附属文件（无法核实全部硬链接） ")]
+        if retained:
+            body.append(f"保留附属文件 {len(retained)} 个，无法核实全部硬链接")
+            body.extend(Path(x).name for x in retained)
         if deferred:
             body.append(f"暂缓清理 {len(deferred)} 项")
             body.extend(MediaLibraryCleanup.describe(deferred[:15]))
@@ -190,24 +233,33 @@ class MediaLibraryCleanup(_PluginBase):
             body.extend(MediaLibraryCleanup.describe(held))
         return title, "\n".join(body)
 
-    def run(self, force_preview=False):
-        if not self._enabled and not force_preview:
+    def run(self):
+        if not self._enabled:
             return
-        cfg = self.cfg.copy()
-        preview = force_preview or self._preview
-        result = self.execute(cfg,preview)
-        if not result["success"] and not force_preview:
-            raise RuntimeError("源文件核对失败，详见插件历史")
-        summary = result.get("output","").split("\n")[0] or "请检查日志"
-        return {"success":result["success"],"message":summary+"，详情见插件页面"}
+        result = self.execute(self.cfg.copy(),self._preview)
+        if not result["success"] or result.get("limit_warning"):
+            raise RuntimeError(result.get("config_error") or result.get("limit_warning") or "源文件核对失败，详见插件历史")
 
     def execute(self,cfg,preview):
         now = datetime.now(ZONE)
         result = dict(started=now.isoformat(), preview=preview, success=False)
+        # 在子进程核验状态目录前拒绝无效输入，不把配置错误误报为目录异常。
+        invalid = []
+        for key,(label,lo,hi) in NUMBER_FIELDS.items():
+            value = cfg.get(key)
+            if (type(value) not in (int,str) or not re.fullmatch(r"[0-9]+",str(value))
+                    or len(str(value))>4300 or not lo<=int(value)<=hi
+                    or (key in ("limit","drop") and int(value)==0 and str(value)!="0")):
+                invalid.append(f"{label}应为 {lo} 至 {hi} 的整数")
+        if invalid:
+            message = "已保存的配置无效：" + "，".join(invalid) + "。请修改并保存。"
+            logger.error(message)
+            if cfg["notify_error"]:
+                self.post_message(mtype=MessageType.MediaServer,title="媒体库清理配置异常",text=message)
+            result.update(config_error=message,finished=datetime.now(ZONE).isoformat())
+            return result
         report_identity = None
         try:
-            if not str(cfg["days"]).isdigit() or not 1<=int(cfg["days"])<=3650:
-                raise ValueError("历史天数无效")
             try:
                 cfg["mappings"] = self.system_pairs()
             except Exception as exc:
@@ -218,7 +270,12 @@ class MediaLibraryCleanup(_PluginBase):
             report_identity = next((line for line in proc.stderr.splitlines()
                                     if line.startswith("STATE_READY ")), None)
             result.update(success=proc.returncode==0 and bool(proc.stdout.strip()), output=proc.stdout.strip())
-            if proc.returncode:
+            marker = re.fullmatch(r"LIMIT_EXCEEDED (\d+) (\d+)", (proc.stderr.splitlines() or [""])[-1])
+            if marker and proc.returncode == (0 if preview else 3):
+                count, limit = marker.groups()
+                prefix = "预览警告" if preview else "清理已中止"
+                result["limit_warning"] = f"{prefix}：候选 {count} 个视频，超过单次上限 {limit} 个，未删除任何文件"
+            elif proc.returncode:
                 result["error"] = (proc.stderr.strip().splitlines() or ["执行失败"])[-1][:400]
         except subprocess.TimeoutExpired as exc:
             result["output"] = (exc.stdout or b"").decode(errors="replace")
@@ -239,19 +296,20 @@ class MediaLibraryCleanup(_PluginBase):
                 json.dump(result,f,ensure_ascii=False)
             tmp.replace(DATA/("history-"+tmp.stem+".json"))
             cutoff = now.timestamp()-int(cfg["days"])*86400
-            for file in DATA.iterdir():
+            for file in (() if preview or result.get("limit_warning") else DATA.iterdir()):
                 if re.fullmatch(r"history-\d{8}-\d{6}-\d{6}\.json|delete-\d{8}-\d{6}-[a-f0-9]{8}\.jsonl",file.name):
                     st=file.lstat()
                     if not file.is_symlink() and st.st_nlink==1 and file.is_file() and st.st_mtime<cutoff:
                         file.unlink()
         except (OSError,ValueError,TypeError):
             result["success"] = False
+            result["report_failed"] = True
             logger.error("状态目录未通过校验或报告写入失败")
         notice = self.report(result)
         output = result.get("output","")
         cleaned = "\n已删除 " in output
         anomaly = (not result["success"] or "待核实 0" not in output.split("\n")[0]
-                   or "\n暂缓 " in output or (preview and "\n候选 " in output)
+                   or "\n保留附属文件" in output or "\n暂缓 " in output or (preview and "\n候选 " in output)
                    or (notice is not None and not cleaned))
         if notice is None and cfg["notify_ok"]:
             notice = ("媒体库清理正常",output.splitlines()[0])
@@ -259,7 +317,7 @@ class MediaLibraryCleanup(_PluginBase):
                 (anomaly and cfg["notify_error"]) or (not cleaned and not anomaly and cfg["notify_ok"])):
             title, text = notice
             if not cfg["details"]:
-                text = "\n".join(x for x in text.splitlines() if x.startswith(("已永久删除","保留待核实","请检查","暂缓清理","预计清理","媒体库视频")) or "北京时间" in x)
+                text = "\n".join(x for x in text.splitlines() if x.startswith(("保留附属文件","清理已中止","预览警告","已永久删除","保留待核实","请检查","暂缓清理","预计清理","媒体库视频")) or "北京时间" in x)
             parts = [""]
             for line in text.splitlines():
                 if len((parts[-1]+line).encode()) > 1700:
@@ -305,8 +363,13 @@ class MediaLibraryCleanup(_PluginBase):
         def switch(key, label):
             return field(key,label,"VSwitch",color="primary")
 
-        def number(key, label, lo, hi):
-            return col(field(key,label,type="number",min=lo,max=hi))
+        def number(key):
+            label,lo,hi = NUMBER_FIELDS[key]
+            error = ("{{ !/^[0-9]+$/.test(String("+key+")) || Number("+key+") < "+str(lo)
+                     +" || Number("+key+") > "+str(hi))
+            if key in ("limit","drop"):
+                error += " || /^00+$/.test(String("+key+"))"
+            return col(field(key,label,type="number",min=lo,max=hi,step=1,required=True,error=error+" }}"))
 
         def group(title, *items):
             return node("VExpansionPanel", content=[
@@ -320,7 +383,7 @@ class MediaLibraryCleanup(_PluginBase):
             action = ("function(e){ e.preventDefault(); " + confirm +
                       "const el=e.currentTarget; if(el.disabled)return; el.disabled=true; "
                       "window.MoviePilotAPI.post('plugin/MediaLibraryCleanup/"+path+"',{})"
-                      ".then(r=>{const v=r?.data??r; window.alert(v?.message||r?.message||'请到插件详情查看运行记录')})"
+                      ".then(r=>{window.alert(r?.message||'请到插件详情查看运行记录')})"
                       ".catch(()=>window.alert('运行失败，请检查插件日志')).finally(()=>{el.disabled=false}) }")
             return node("VBtn","立即预览" if preview else "确认后执行",type="button",onClick=action,
                         color="primary" if preview else "error",variant="tonal",
@@ -357,9 +420,10 @@ class MediaLibraryCleanup(_PluginBase):
                       row(col(switch("nfo","NFO 和 .plexmatch")),col(switch("images","海报和剧照")),
                           col(switch("subtitles","同名外挂字幕")),col(switch("empty","本次腾空的目录")))),
                 group("安全阈值与宽限期",
-                      row(number("limit","单次上限（个）",1,500),number("drop","数量降幅上限（%）",1,99),
-                          number("grace","宽限期（小时）",0,8760),number("days","历史保留（天）",1,3650)),
-                      note("超过任一上限会整批暂停。宽限期从首次正式核对发现源文件消失时起算，0 表示不等待。")),
+                      row(number("limit"),number("drop"),number("grace"),number("days")),
+                      note("单次上限和数量降幅上限各自填 0 表示不限制。两项均为 0 时，正式运行可能一次永久删除全部符合条件的视频。"),
+                      note("降幅按所有媒体库视频总数与上次正式清理后的总数比较。历史保留 1 至 3650 天，仅清退旧记录。"),
+                      note("超过单次上限仍可预览全部候选，正式清理整批暂停。宽限期从首次正式核对发现源文件消失时起算，0 表示不等待。")),
                 group("通知与剧集明细",
                       row(col(switch("notify_clean","清理成功")),col(switch("notify_error","异常或待核实")),
                           col(switch("notify_ok","正常无变化")),col(switch("details","附带剧集明细"))),
@@ -390,10 +454,14 @@ class MediaLibraryCleanup(_PluginBase):
                 label+=" · "+("完成" if row["success"] else "失败")
                 if lines: label+=" · "+lines[0]
                 info=lines[1:]
+                if row.get("limit_warning"):
+                    if not panels:
+                        items.append({"component":"VAlert","props":{"type":"warning","text":row["limit_warning"]}})
+                    info.insert(0,row["limit_warning"])
                 if row.get("error"): info.append(row["error"])
                 panels.append({"component":"VExpansionPanel","content":[
                     {"component":"VExpansionPanelTitle","text":label},
-                    {"component":"VExpansionPanelText","content":[{"component":"VListItem","props":{"title":line}} for line in info or ["无变动"]]}]})
+                    {"component":"VExpansionPanelText","content":[{"component":"div","text":line,"props":{"style":"overflow-wrap:anywhere","class":"py-1"}} for line in info or ["无变动"]]}]})
             except (OSError,ValueError,KeyError):
                 continue
         if panels: items.append({"component":"VExpansionPanels","content":panels})

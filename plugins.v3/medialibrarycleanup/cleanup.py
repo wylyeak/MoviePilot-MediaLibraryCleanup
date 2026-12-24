@@ -1,4 +1,5 @@
 """Verify hard links and clean only confirmed library entries."""
+import hashlib
 import datetime, fcntl, json, os, re, stat, sys, uuid
 from pathlib import Path
 
@@ -15,8 +16,11 @@ def check(ok, why):
 def configure(cfg):
     global source_for, cats, skips, opt, meta
     opt=dict(cfg)
-    for key,lo,hi in [('limit',1,500),('drop',1,99),('grace',0,8760),('days',1,3650)]:
-        check(str(cfg[key]).isdigit() and lo<=int(cfg[key])<=hi,'数值设置无效 '+key)
+    for key,lo,hi in [('limit',0,500),('drop',0,99),('grace',0,8760),('days',1,3650)]:
+        raw=cfg.get(key)
+        check(type(raw) in (int,str) and re.fullmatch(r'[0-9]+',str(raw)) and
+              lo<=int(raw)<=hi and (key not in ('limit','drop') or int(raw)>0 or str(raw)=='0'),
+              '数值设置无效 '+key)
         opt[key]=int(cfg[key])
     for k in ('videos','nfo','images','empty','subtitles'):
         check(type(opt[k]) is bool,'开关无效 '+k)
@@ -175,6 +179,19 @@ def plan(old,current):
         else: unknown.append(p)
     return known,move,unknown
 
+def descendants(folder):
+    """共享海报判定不能忽略不可读的子目录。"""
+    def fail(error):
+        raise error
+    for parent,dirs,names in os.walk(folder,onerror=fail,followlinks=False):
+        for name in dirs+names:
+            yield Path(parent)/name
+
+def shared_art(p):
+    """通用海报和剧集元数据只走整组检查，防止与视频同名时绕过保护。"""
+    return p.name=='.plexmatch' or re.fullmatch(
+        r'tvshow|movie|season|poster|folder|logo|clearlogo|banner|backdrop|fanart\d*|season\d+-poster',p.stem,re.I)
+
 def sidecars(move):
     extra={}
     for folder in {p.parent for p in move}:
@@ -182,7 +199,7 @@ def sidecars(move):
         others={x.stem for x in folder.iterdir() if x.suffix.lower() in video and x not in move}
         group=[p for p in group if p.stem not in others]
         for x in folder.iterdir():
-            if excluded(x): continue
+            if excluded(x) or shared_art(x): continue
             if opt['subtitles'] and x.suffix.lower() in sub and any(re.fullmatch(re.escape(p.stem)+r'(?:\.[\w-]+)*',x.stem) for p in group):
                 extra[x]=identity(x)
             if x.suffix.lower() in meta and any(x.stem in (p.stem,p.stem+'-thumb',p.stem+'-poster',p.stem+'-fanart') for p in group):
@@ -201,27 +218,59 @@ def sidecars(move):
         if not any(folder!=lib/c and folder.is_relative_to(lib/c) for lib in source_for for c in cats[lib]): continue
         shared={}
         safe=True
-        for x in folder.rglob('*'):
+        for x in descendants(folder):
             if excluded(x) or x.is_symlink():
                 safe=False; break
             if x.is_dir() or x in move or x in extra: continue
-            if ((opt['nfo'] and x.name=='.plexmatch') or (x.suffix.lower() in meta and
-                re.fullmatch(r'tvshow|movie|season|poster|folder|logo|clearlogo|banner|backdrop|fanart\d*|season\d+-poster',x.stem,re.I))):
+            if ((opt['nfo'] and x.name=='.plexmatch') or (x.suffix.lower() in meta and shared_art(x))):
                 shared[x]=identity(x)
             else:
                 safe=False; break
         if safe: extra.update(shared)
     return extra
 
-def delete_confirmed(move, known):
-    run=datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+def file_record(p,stamp):
+    """记录路径所指文件及链接状态，用于预览与正式复核。"""
+    st=p.lstat()
+    check(stat.S_ISREG(st.st_mode) and p.resolve(strict=True)==p and
+          [st.st_ino,st.st_size,st.st_mtime_ns]==stamp,'候选文件已改变')
+    return [st.st_dev,*stamp,st.st_nlink,st.st_ctime_ns]
+
+def prepare_batch(move):
+    """只接受能在原候选中逐个核实所有目录项的附属文件。"""
     extra=sidecars(move)
+    records={p:file_record(p,stamp) for p,stamp in {**move,**extra}.items()}
+    groups={}
+    for p in extra:
+        key=tuple(records[p][:2])
+        groups.setdefault(key,set()).add(p)
+    held=set()
+    for paths in groups.values():
+        entries=set()
+        for p in paths:
+            parent=p.parent.stat()
+            entries.add((parent.st_dev,parent.st_ino,p.name))
+        if len(entries)!=len(paths) or any(records[p][4]!=len(paths) for p in paths):
+            held.update(paths)
+    approved={p:v for p,v in extra.items() if p not in held}
+    manifest=[sorted((str(p),records[p]) for p in paths) for paths in (move,approved,held)]
+    digest=hashlib.sha256(json.dumps(manifest,separators=(',',':')).encode()).hexdigest()
+    return approved,held,digest
+
+def delete_confirmed(move, known, expected):
+    run=datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+    extra,_,digest=prepare_batch(move)
+    check(digest==expected,'清理清单已改变')
     batch={**move,**extra}
+    remaining={}
+    for p in extra:
+        key=(p.lstat().st_dev,extra[p][0])
+        remaining.setdefault(key,set()).add(p)
     def verify(p):
         root,=[r for r in source_for if any(p.is_relative_to(r/c) for c in cats[r])]
         check(not excluded(p) and p.resolve(strict=True)==p and identity(p)==batch[p] and p.stat().st_dev==root.stat().st_dev,'文件已改变')
-        check(p.lstat().st_nlink==1,'文件存在其他硬链接，停止删除')
         if p in move:
+            check(p.lstat().st_nlink==1,'视频存在其他硬链接，停止删除')
             stamp,paths=known[str(p)]
             check(stamp==move[p] and paths and p.suffix.lower() in video,'来源记录异常')
             for name in paths:
@@ -230,12 +279,23 @@ def delete_confirmed(move, known):
             check(p.lstat().st_nlink==1,'文件已重新关联')
         else:
             check(p.name=='.plexmatch' or p.suffix.lower() in meta,'附属文件类型异常')
+            peers=remaining[(root.stat().st_dev,batch[p][0])]
+            for q in peers:
+                record=file_record(q,extra[q])
+                check(record[0]==root.stat().st_dev and record[4]==len(peers),'附属文件链接已变化')
         return root
     for p in batch: verify(p)
-    check(sidecars(move)==extra,'附属文件已变化')
+    check(prepare_batch(move)[2]==expected,'清理清单已改变')
     with (home/('delete-'+run+'.jsonl')).open('x') as log:
         for p,stamp in batch.items():
+            if p in extra:
+                # 视频已先解除链接。若有视频恢复或新剧集进入，重新筛选并停止过期操作。
+                scope=p.parent.parent if re.fullmatch(r'Season \d+',p.parent.name) else p.parent
+                related={q:v for q,v in move.items() if q.is_relative_to(scope)}
+                check(all(missing(q) for q in related) and sidecars(related).get(p)==stamp,
+                      '附属文件已不符合清理条件')
             root=verify(p)
+            peers=None if p in move else remaining[(root.stat().st_dev,stamp[0])]
             flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY
             fd=os.open(root,flags)
             try:
@@ -243,11 +303,15 @@ def delete_confirmed(move, known):
                     child=os.open(part,flags,dir_fd=fd)
                     os.close(fd)
                     fd=child
+                check(os.path.samestat(os.fstat(fd),p.parent.stat()) and p.parent.resolve(strict=True)==p.parent,
+                      '父目录已改变')
                 st=os.stat(p.name,dir_fd=fd,follow_symlinks=False)
                 check(stat.S_ISREG(st.st_mode) and st.st_dev==root.stat().st_dev and
                       [st.st_ino,st.st_size,st.st_mtime_ns]==stamp and
-                      st.st_nlink==1,'删除前文件已变化')
+                      st.st_nlink==(1 if peers is None else len(peers)),'删除前文件已变化')
                 os.unlink(p.name,dir_fd=fd)
+                if peers is not None:
+                    peers.remove(p)
             finally:
                 os.close(fd)
             if p in move: print('已删除',' '.join(str(p).splitlines()),flush=True)
@@ -368,16 +432,27 @@ def main(mode):
     if reset: print("目录基线初始化，本轮不删除")
     for p in move: print('候选' if p in due else '暂缓',' '.join(str(p).splitlines()))
     for p in unknown[:15]: print('保留',' '.join(str(p).splitlines()))
-    check(len(current)*100>=previous.get('count',0)*(100-opt['drop']),'媒体库数量异常减少')
-    check(len(due)<=opt['limit'],'超过单次清理上限')
+    if opt['drop']>0:
+        check(len(current)*100>=previous.get('count',0)*(100-opt['drop']),'媒体库数量异常减少')
+    if opt['limit']>0 and len(due)>opt['limit']:
+        # 专用退出码只用于删除前的上限拦截，避免从异常或文件名推断删除状态。
+        print(f"LIMIT_EXCEEDED {len(due)} {opt['limit']}",file=sys.stderr,flush=True)
+        if mode=='--apply':
+            raise SystemExit(3)
+    extra,held,digest=prepare_batch(due)
+    for p in sorted(held):
+        print('保留附属文件（无法核实全部硬链接）',' '.join(str(p).splitlines()))
     if mode=='--preview':
-        if due: print('附属文件候选',len(sidecars(due)))
+        if due: print('附属文件候选',len(extra))
+        print('清理清单校验值',digest)
         return
+    if 'expected_plan' in opt:
+        check(opt['expected_plan']==digest,'预览与执行清单不一致，停止清理')
     if due:
         check(mounts()==detected,'挂载身份变化')
         check(inventory()==current and plan(known,current)[1]==move,'复核出现变化，跳过')
         check(mounts()==detected,'挂载身份变化')
-        delete_confirmed(due,known)
+        delete_confirmed(due,known,digest)
         for p in due:
             known.pop(str(p))
             since.pop(str(p))
